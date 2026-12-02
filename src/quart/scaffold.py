@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import pkgutil
 import sys
+import threading
 from collections import defaultdict
 from functools import wraps
 from json import JSONDecoder, JSONEncoder
@@ -104,6 +105,10 @@ class Scaffold:
         self.template_folder = Path(template_folder) if template_folder is not None else None
 
         self.root_path = _find_root_path(import_name, root_path)
+
+        # A lock shared by registration (mounting) and deferred
+        # (runtime) additions so the two cannot interleave.
+        self._lock = threading.RLock()
 
         self._static_folder: Optional[Path] = None
         self._static_url_path: Optional[str] = None
@@ -821,7 +826,9 @@ class Scaffold:
             return error_type, None
 
     def _check_setup_finished(self, f_name: str) -> None:
-        raise NotImplementedError()
+        # Setup methods may be called at runtime, the deferred
+        # application ensures consistency.
+        pass
 
 
 def _endpoint_from_view_func(view_func: Callable) -> str:

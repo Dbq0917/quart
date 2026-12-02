@@ -421,3 +421,47 @@ async def test_nested_callback_order() -> None:
         await (await client.get("/a")).get_data()
     ) == b"app_1, app_2, parent_1, parent_2, child_1, child_2"  # type: ignore
     assert (await (await client.get("/b")).get_data()) == b"child"  # type: ignore
+
+
+@pytest.mark.asyncio
+async def test_runtime_registration_and_late_route() -> None:
+    app = Quart(__name__)
+    blueprint = Blueprint("blueprint", __name__)
+
+    @blueprint.route("/page/")
+    async def page() -> ResponseReturnValue:
+        return "page"
+
+    @blueprint.before_app_request
+    async def before() -> None:
+        pass
+
+    app.register_blueprint(blueprint, url_prefix="/first")
+
+    async with app.test_client() as client:
+        response = await client.get("/first/page/")
+        assert response.status_code == 200
+
+    # Mount the same blueprint again at runtime, after requests
+    app.register_blueprint(blueprint, url_prefix="/second", name="second")
+    # Re-registering the same name is idempotent
+    app.register_blueprint(blueprint, url_prefix="/first")
+
+    # Add a route at runtime, after the registrations
+    @blueprint.route("/late/")
+    async def late() -> ResponseReturnValue:
+        return "late"
+
+    async with app.test_client() as client:
+        for prefix in ("/first", "/second"):
+            response = await client.get(f"{prefix}/page/")
+            assert response.status_code == 200
+            response = await client.get(f"{prefix}/late/")
+            assert response.status_code == 200
+            assert (await response.get_data()) == b"late"
+
+    # The same name re-registration must not duplicate rules
+    rules = [rule for rule in app.url_map.iter_rules() if rule.endpoint == "blueprint.page"]
+    assert len(rules) == 1
+    # The record_once function must not be replayed
+    assert app.before_request_funcs[None].count(before) == 1

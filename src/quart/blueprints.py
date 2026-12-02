@@ -73,9 +73,6 @@ class Blueprint(Scaffold):
             blueprint.
     """
 
-    warn_on_modifications = False
-    _got_registered_once = False
-
     def __init__(
         self,
         name: str,
@@ -103,18 +100,10 @@ class Blueprint(Scaffold):
         self.url_values_defaults = url_defaults
         self.cli_group = cli_group
         self._blueprints: List[Tuple["Blueprint", dict]] = []
-
-    def _check_setup_finished(self, f_name: str) -> None:
-        if self._got_registered_once:
-            raise AssertionError(
-                f"The setup method '{f_name}' can no longer be called on"
-                f" the blueprint '{self.name}'. It has already been"
-                " registered at least once, any changes will not be"
-                " applied consistently.\n"
-                "Make sure all imports, decorators, functions, etc."
-                " needed to set up the blueprint are done before"
-                " registering it.\n"
-            )
+        # Each registration (mount point) records its setup state and
+        # how many deferred functions it has applied, so that later
+        # additions can be applied by difference to every mount.
+        self._registrations: List[Tuple["BlueprintSetupState", int]] = []
 
     @setupmethod
     def add_url_rule(
@@ -547,7 +536,12 @@ class Blueprint(Scaffold):
     @setupmethod
     def record(self, func: DeferredSetupFunction) -> None:
         """Used to register a deferred action."""
-        self.deferred_functions.append(func)
+        with self._lock:
+            self.deferred_functions.append(func)
+            for index, (state, applied) in enumerate(self._registrations):
+                for deferred_func in self.deferred_functions[applied:]:
+                    deferred_func(state)
+                self._registrations[index] = (state, len(self.deferred_functions))
 
     @setupmethod
     def record_once(self, func: DeferredSetupFunction) -> None:
@@ -582,31 +576,31 @@ class Blueprint(Scaffold):
         """
 
         name = f"{options.get('name_prefix', '')}.{options.get('name', self.name)}".lstrip(".")
-        if name in app.blueprints and app.blueprints[name] is not self:
-            raise ValueError(
-                f"Blueprint name '{self.name}' "
-                f"is already registered by {app.blueprints[self.name]}. "
-                "Blueprints must have unique names"
+        with self._lock:
+            if name in app.blueprints:
+                if app.blueprints[name] is not self:
+                    raise ValueError(
+                        f"Blueprint name '{self.name}' "
+                        f"is already registered by {app.blueprints[self.name]}. "
+                        "Blueprints must have unique names"
+                    )
+                # Re-registering the same name is idempotent
+                return
+
+            first_blueprint_registration = not any(
+                blueprint is self for blueprint in app.blueprints.values()
             )
 
-        first_blueprint_registration = not any(
-            blueprint is self for blueprint in app.blueprints.values()
-        )
-        first_name_registration = name not in app.blueprints
+            app.blueprints[name] = self
 
-        app.blueprints[name] = self
-        self._got_registered_once = True
+            state = self.make_setup_state(app, options, first_blueprint_registration)
 
-        state = self.make_setup_state(app, options, first_blueprint_registration)
-
-        if self.has_static_folder:
-            state.add_url_rule(
-                self.static_url_path + "/<path:filename>",
-                view_func=self.send_static_file,
-                endpoint="static",
-            )
-
-        if first_blueprint_registration or first_name_registration:
+            if self.has_static_folder:
+                state.add_url_rule(
+                    self.static_url_path + "/<path:filename>",
+                    view_func=self.send_static_file,
+                    endpoint="static",
+                )
 
             def extend(bp_dict: dict, parent_dict: dict) -> None:
                 for key, values in bp_dict.items():
@@ -643,38 +637,39 @@ class Blueprint(Scaffold):
             extend(self.url_value_preprocessors, app.url_value_preprocessors)
             extend(self.template_context_processors, app.template_context_processors)
 
-        for func in self.deferred_functions:
-            func(state)
+            for func in self.deferred_functions:
+                func(state)
+            self._registrations.append((state, len(self.deferred_functions)))
 
-        cli_resolved_group = options.get("cli_group", self.cli_group)
+            cli_resolved_group = options.get("cli_group", self.cli_group)
 
-        if self.cli.commands:
-            if cli_resolved_group is None:
-                app.cli.commands.update(self.cli.commands)
-            elif cli_resolved_group is Ellipsis:
-                self.cli.name = name
-                app.cli.add_command(self.cli)
-            else:
-                self.cli.name = cli_resolved_group
-                app.cli.add_command(self.cli)
+            if self.cli.commands:
+                if cli_resolved_group is None:
+                    app.cli.commands.update(self.cli.commands)
+                elif cli_resolved_group is Ellipsis:
+                    self.cli.name = name
+                    app.cli.add_command(self.cli)
+                else:
+                    self.cli.name = cli_resolved_group
+                    app.cli.add_command(self.cli)
 
-        for blueprint, bp_options in self._blueprints:
-            bp_options = bp_options.copy()
-            bp_url_prefix = bp_options.get("url_prefix")
-            if bp_url_prefix is None:
-                bp_url_prefix = blueprint.url_prefix
+            for blueprint, bp_options in self._blueprints:
+                bp_options = bp_options.copy()
+                bp_url_prefix = bp_options.get("url_prefix")
+                if bp_url_prefix is None:
+                    bp_url_prefix = blueprint.url_prefix
 
-            if state.url_prefix is not None and bp_url_prefix is not None:
-                bp_options["url_prefix"] = (
-                    state.url_prefix.rstrip("/") + "/" + bp_url_prefix.lstrip("/")
-                )
-            elif bp_url_prefix is not None:
-                bp_options["url_prefix"] = bp_url_prefix
-            elif state.url_prefix is not None:
-                bp_options["url_prefix"] = state.url_prefix
+                if state.url_prefix is not None and bp_url_prefix is not None:
+                    bp_options["url_prefix"] = (
+                        state.url_prefix.rstrip("/") + "/" + bp_url_prefix.lstrip("/")
+                    )
+                elif bp_url_prefix is not None:
+                    bp_options["url_prefix"] = bp_url_prefix
+                elif state.url_prefix is not None:
+                    bp_options["url_prefix"] = state.url_prefix
 
-            bp_options["name_prefix"] = name
-            blueprint.register(app, bp_options)
+                bp_options["name_prefix"] = name
+                blueprint.register(app, bp_options)
 
     def make_setup_state(
         self, app: "Quart", options: dict, first_registration: bool = False

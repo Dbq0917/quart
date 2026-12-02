@@ -305,18 +305,6 @@ class Quart(Scaffold):
 
         self.template_context_processors[None] = [_default_template_context_processor]
 
-    def _check_setup_finished(self, f_name: str) -> None:
-        if self._got_first_request:
-            raise AssertionError(
-                f"The setup method '{f_name}' can no longer be called"
-                " on the application. It has already handled its first"
-                " request, any changes will not be applied"
-                " consistently.\n"
-                "Make sure all imports, decorators, functions, etc."
-                " needed to set up the application are done before"
-                " running it."
-            )
-
     @property
     def name(self) -> str:  # type: ignore
         """The name of this application.
